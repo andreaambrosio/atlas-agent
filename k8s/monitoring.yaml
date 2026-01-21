@@ -1,0 +1,349 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  namespace: atlas
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 15s
+      evaluation_interval: 15s
+
+    alerting:
+      alertmanagers:
+        - static_configs:
+            - targets: []
+
+    rule_files:
+      - /etc/prometheus/rules/*.yml
+
+    scrape_configs:
+      - job_name: 'prometheus'
+        static_configs:
+          - targets: ['localhost:9090']
+
+      - job_name: 'atlas-agent'
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names:
+                - atlas
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+            action: keep
+            regex: true
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
+            action: replace
+            target_label: __metrics_path__
+            regex: (.+)
+          - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+            action: replace
+            regex: ([^:]+)(?::\d+)?;(\d+)
+            replacement: $1:$2
+            target_label: __address__
+
+  rules.yml: |
+    groups:
+      - name: atlas-alerts
+        rules:
+          - alert: AtlasAgentDown
+            expr: up{job="atlas-agent"} == 0
+            for: 1m
+            labels:
+              severity: critical
+            annotations:
+              summary: "ATLAS agent is down"
+              description: "ATLAS agent has been down for more than 1 minute"
+
+          - alert: HighErrorRate
+            expr: rate(atlas_errors_total[5m]) > 0.1
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "High error rate detected"
+              description: "Error rate is above 0.1 per second"
+
+          - alert: LowWinRate
+            expr: atlas_win_rate < 0.3
+            for: 1h
+            labels:
+              severity: warning
+            annotations:
+              summary: "Trading win rate is low"
+              description: "Win rate has dropped below 30%"
+
+          - alert: HighGasUsage
+            expr: atlas_gas_spent_usd > 100
+            for: 1h
+            labels:
+              severity: warning
+            annotations:
+              summary: "High gas spending"
+              description: "Gas spending is above $100/hour"
+
+          - alert: NegativePnL
+            expr: atlas_net_pnl_usd < -1000
+            for: 30m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Significant losses detected"
+              description: "Net P&L is below -$1000"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+  namespace: atlas
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: prometheus
+  template:
+    metadata:
+      labels:
+        app: prometheus
+    spec:
+      containers:
+        - name: prometheus
+          image: prom/prometheus:v2.45.0
+          args:
+            - '--config.file=/etc/prometheus/prometheus.yml'
+            - '--storage.tsdb.path=/prometheus'
+            - '--storage.tsdb.retention.time=30d'
+          ports:
+            - containerPort: 9090
+          volumeMounts:
+            - name: config
+              mountPath: /etc/prometheus
+            - name: data
+              mountPath: /prometheus
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu: "100m"
+            limits:
+              memory: "512Mi"
+              cpu: "500m"
+      volumes:
+        - name: config
+          configMap:
+            name: prometheus-config
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  namespace: atlas
+spec:
+  type: ClusterIP
+  ports:
+    - port: 9090
+      targetPort: 9090
+  selector:
+    app: prometheus
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboards
+  namespace: atlas
+data:
+  atlas-dashboard.json: |
+    {
+      "dashboard": {
+        "title": "ATLAS Trading Agent",
+        "uid": "atlas-main",
+        "timezone": "browser",
+        "refresh": "10s",
+        "panels": [
+          {
+            "title": "Net P&L",
+            "type": "stat",
+            "gridPos": {"h": 4, "w": 6, "x": 0, "y": 0},
+            "targets": [
+              {"expr": "atlas_net_pnl_usd", "legendFormat": "Net P&L"}
+            ],
+            "fieldConfig": {
+              "defaults": {
+                "unit": "currencyUSD",
+                "color": {"mode": "thresholds"},
+                "thresholds": {
+                  "steps": [
+                    {"color": "red", "value": null},
+                    {"color": "green", "value": 0}
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "title": "Total Trades",
+            "type": "stat",
+            "gridPos": {"h": 4, "w": 6, "x": 6, "y": 0},
+            "targets": [
+              {"expr": "atlas_trades_total", "legendFormat": "Trades"}
+            ]
+          },
+          {
+            "title": "Win Rate",
+            "type": "gauge",
+            "gridPos": {"h": 4, "w": 6, "x": 12, "y": 0},
+            "targets": [
+              {"expr": "atlas_win_rate * 100", "legendFormat": "Win Rate"}
+            ],
+            "fieldConfig": {
+              "defaults": {
+                "unit": "percent",
+                "min": 0,
+                "max": 100,
+                "thresholds": {
+                  "steps": [
+                    {"color": "red", "value": null},
+                    {"color": "yellow", "value": 40},
+                    {"color": "green", "value": 60}
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "title": "Gas Spent (24h)",
+            "type": "stat",
+            "gridPos": {"h": 4, "w": 6, "x": 18, "y": 0},
+            "targets": [
+              {"expr": "increase(atlas_gas_spent_usd[24h])", "legendFormat": "Gas"}
+            ],
+            "fieldConfig": {
+              "defaults": {"unit": "currencyUSD"}
+            }
+          },
+          {
+            "title": "P&L Over Time",
+            "type": "timeseries",
+            "gridPos": {"h": 8, "w": 24, "x": 0, "y": 4},
+            "targets": [
+              {"expr": "atlas_cumulative_pnl_usd", "legendFormat": "Cumulative P&L"}
+            ],
+            "fieldConfig": {
+              "defaults": {
+                "unit": "currencyUSD",
+                "custom": {
+                  "fillOpacity": 20,
+                  "gradientMode": "scheme"
+                }
+              }
+            }
+          },
+          {
+            "title": "Trades by Skill",
+            "type": "piechart",
+            "gridPos": {"h": 8, "w": 8, "x": 0, "y": 12},
+            "targets": [
+              {"expr": "atlas_trades_by_skill", "legendFormat": "{{skill}}"}
+            ]
+          },
+          {
+            "title": "Profit by Chain",
+            "type": "barchart",
+            "gridPos": {"h": 8, "w": 8, "x": 8, "y": 12},
+            "targets": [
+              {"expr": "atlas_profit_by_chain", "legendFormat": "{{chain}}"}
+            ]
+          },
+          {
+            "title": "Trade Execution Time",
+            "type": "histogram",
+            "gridPos": {"h": 8, "w": 8, "x": 16, "y": 12},
+            "targets": [
+              {"expr": "atlas_trade_duration_seconds_bucket", "legendFormat": "{{le}}"}
+            ]
+          },
+          {
+            "title": "Recent Trades",
+            "type": "table",
+            "gridPos": {"h": 8, "w": 24, "x": 0, "y": 20},
+            "targets": [
+              {"expr": "atlas_recent_trades", "format": "table"}
+            ]
+          }
+        ]
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+  namespace: atlas
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: grafana
+  template:
+    metadata:
+      labels:
+        app: grafana
+    spec:
+      containers:
+        - name: grafana
+          image: grafana/grafana:10.0.0
+          ports:
+            - containerPort: 3000
+          env:
+            - name: GF_SECURITY_ADMIN_PASSWORD
+              value: "admin"  # Change in production!
+            - name: GF_INSTALL_PLUGINS
+              value: "grafana-piechart-panel"
+          volumeMounts:
+            - name: dashboards
+              mountPath: /var/lib/grafana/dashboards
+            - name: datasources
+              mountPath: /etc/grafana/provisioning/datasources
+          resources:
+            requests:
+              memory: "128Mi"
+              cpu: "100m"
+            limits:
+              memory: "256Mi"
+              cpu: "200m"
+      volumes:
+        - name: dashboards
+          configMap:
+            name: grafana-dashboards
+        - name: datasources
+          configMap:
+            name: grafana-datasources
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-datasources
+  namespace: atlas
+data:
+  datasources.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: Prometheus
+        type: prometheus
+        access: proxy
+        url: http://prometheus:9090
+        isDefault: true
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+  namespace: atlas
+spec:
+  type: ClusterIP
+  ports:
+    - port: 3000
+      targetPort: 3000
+  selector:
+    app: grafana
